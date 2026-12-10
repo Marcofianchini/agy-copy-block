@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import os
 import pathlib
@@ -257,9 +259,10 @@ class CopyBlockTests(unittest.TestCase):
         ])
         fake_bin = pathlib.Path(self.d, "bin")
         fake_bin.mkdir()
-        fake_xclip = fake_bin / "xclip"
-        fake_xclip.write_text("#!/bin/sh\necho 'Error: Can not open display' >&2\nexit 1\n")
-        fake_xclip.chmod(fake_xclip.stat().st_mode | stat.S_IXUSR)
+        for tool in ("xclip", "pbcopy"):
+            fake = fake_bin / tool
+            fake.write_text("#!/bin/sh\necho 'clipboard unavailable' >&2\nexit 1\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
 
         r = run_cb(self.d, "-c", cid, "1", env={"PATH": f"{fake_bin}:/usr/bin:/bin"})
         self.assertEqual(r.returncode, 0, r.stderr)
