@@ -17,7 +17,8 @@ def run_cb(home: str, *args: str, env: dict | None = None) -> subprocess.Complet
         "HOME": home,
         "ANTIGRAVITY_APP_DATA_DIR": str(pathlib.Path(home, ".gemini/antigravity-cli")),
     }
-    for k in ("WAYLAND_DISPLAY", "DISPLAY", "TMUX", "ANTIGRAVITY_AGENT",
+    for k in ("WAYLAND_DISPLAY", "DISPLAY", "TMUX", "STY", "XDG_CACHE_HOME",
+              "COPY_BLOCK_LAST_FILE", "ANTIGRAVITY_AGENT",
               "ANTIGRAVITY_CONVERSATION_ID", "COPY_BLOCK_CONVERSATION"):
         e.pop(k, None)
     e["PATH"] = "/usr/bin:/bin"
@@ -263,8 +264,27 @@ class CopyBlockTests(unittest.TestCase):
         r = run_cb(self.d, "-c", cid, "1", env={"PATH": f"{fake_bin}:/usr/bin:/bin"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("osc52", r.stdout)
-        with open("/tmp/copy-block.last", encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "echo fallback-ok\n")
+        saved = pathlib.Path(self.d, ".cache/agy-copy-block/last")
+        self.assertTrue(saved.is_file(), f"expected private cache at {saved}")
+        self.assertEqual(saved.read_text(encoding="utf-8"), "echo fallback-ok\n")
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+
+    def test_version_and_install_uninstall_script(self):
+        rv = run_cb(self.d, "--version")
+        self.assertEqual(rv.returncode, 0, rv.stderr)
+        self.assertRegex(rv.stdout.strip(), r"^copy-block \d+\.\d+\.\d+$")
+
+        installer = str(pathlib.Path(SCRIPT).parent / "install.sh")
+        prefix = pathlib.Path(self.d, "custom-bin")
+        ri = subprocess.run(["bash", installer, "--prefix", str(prefix)], capture_output=True, text=True)
+        self.assertEqual(ri.returncode, 0, ri.stderr)
+        self.assertTrue((prefix / "copy-block").is_file())
+        self.assertTrue((prefix / "cb").is_symlink())
+
+        ru = subprocess.run(["bash", installer, "--uninstall", "--prefix", str(prefix)], capture_output=True, text=True)
+        self.assertEqual(ru.returncode, 0, ru.stderr)
+        self.assertFalse((prefix / "copy-block").exists())
+        self.assertFalse((prefix / "cb").exists())
 
 
 if __name__ == "__main__":

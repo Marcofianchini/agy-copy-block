@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.9", "3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Syntax check
+        run: python3 -m py_compile copy-block tests/test_copy_block.py
+      - name: Run unit tests
+        run: python3 -m unittest -v tests/test_copy_block.py
+      - name: Smoke-test installer
+        run: |
+          ./install.sh --prefix "$RUNNER_TEMP/cb-bin"
+          "$RUNNER_TEMP/cb-bin/cb" --version
+          ./install.sh --uninstall --prefix "$RUNNER_TEMP/cb-bin"

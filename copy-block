@@ -25,6 +25,7 @@ from pathlib import Path
 
 APP_DATA_ENV = "ANTIGRAVITY_APP_DATA_DIR"
 DEFAULT_APP_DATA = Path.home() / ".gemini" / "antigravity-cli"
+__version__ = "2.2.0"
 
 SHELL_LANGS = {
     "sh", "bash", "zsh", "shell", "fish", "ksh", "dash", "ash",
@@ -437,29 +438,68 @@ def format_list(blocks: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def save_last_file(text: str) -> Path:
-    primary = Path("/tmp/copy-block.last")
+def default_last_file() -> Path:
+    override = os.environ.get("COPY_BLOCK_LAST_FILE")
+    if override:
+        return Path(override).expanduser()
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+    return base / "agy-copy-block" / "last"
+
+
+def save_last_file(text: str) -> Path | None:
+    """Atomically save the copied block with owner-only permissions (0600)."""
     payload = text if text.endswith("\n") else text + "\n"
-    try:
-        primary.write_text(payload, encoding="utf-8")
-        return primary
-    except OSError:
-        fallback = Path(tempfile.gettempdir()) / f"copy-block-{os.getuid()}.last"
-        fallback.write_text(payload, encoding="utf-8")
-        return fallback
+    candidates = [
+        default_last_file(),
+        Path(tempfile.gettempdir()) / f"agy-copy-block-{os.getuid()}.last"
+        if hasattr(os, "getuid")
+        else Path(tempfile.gettempdir()) / "agy-copy-block.last",
+    ]
+    for target in candidates:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(target.parent, 0o700)
+            except OSError:
+                pass
+            fd, tmp_name = tempfile.mkstemp(prefix=".last-", dir=str(target.parent))
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except (AttributeError, OSError):
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp_name, target)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return target
+        except OSError:
+            continue
+    return None
 
 
 def copy_to_clipboard(text: str) -> tuple[str, Path | None, str | None]:
-    """Copy text via native clipboard tool, falling back to OSC 52 + saved file."""
+    """Copy text via native clipboard tool, falling back to tmux/OSC 52 + private cache file."""
     cmds: list[tuple[list[str], str]] = []
     if sys.platform == "darwin":
         cmds.append((["pbcopy"], "pbcopy"))
+    elif sys.platform == "win32":
+        cmds.append((["clip.exe"], "clip.exe"))
+        cmds.append((["powershell.exe", "-NoProfile", "-Command", "Set-Clipboard"], "powershell"))
     else:
         if os.environ.get("WAYLAND_DISPLAY"):
             cmds.append((["wl-copy"], "wl-copy"))
         if os.environ.get("DISPLAY"):
             cmds.append((["xclip", "-selection", "clipboard"], "xclip"))
             cmds.append((["xsel", "--clipboard", "--input"], "xsel"))
+        cmds.append((["termux-clipboard-set"], "termux-clipboard"))
+        # WSL bridge to Windows clipboard
         cmds.append((["clip.exe"], "clip.exe"))
 
     for cmd, name in cmds:
@@ -485,11 +525,14 @@ def copy_to_clipboard(text: str) -> tuple[str, Path | None, str | None]:
         except (subprocess.SubprocessError, OSError):
             pass
 
-    # OSC 52 fallback (SSH / container / tmux)
+    # OSC 52 fallback (SSH / container / tmux / screen)
     encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
     osc = f"\x1b]52;c;{encoded}\x07"
     if os.environ.get("TMUX"):
         osc = f"\x1bPtmux;\x1b{osc}\x1b\\"
+    elif os.environ.get("STY"):
+        # GNU Screen DCS passthrough
+        osc = f"\x1bP{osc}\x1b\\"
 
     warn = None
     if len(encoded) > OSC52_SAFE_B64_LIMIT:
@@ -559,6 +602,7 @@ def main() -> None:
     parser.add_argument("-c", "--conv", help="Conversation UUID (or unique prefix)")
     parser.add_argument("-i", "--interactive", action="store_true", help="Pick interactively (fzf or prompt) if multiple blocks")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress conversation header on stderr")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
 
     if args.message < 1:
