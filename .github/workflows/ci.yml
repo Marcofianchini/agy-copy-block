@@ -28,5 +28,6 @@ jobs:
       - name: Smoke-test installer
         run: |
           ./install.sh --prefix "$RUNNER_TEMP/cb-bin"
-          "$RUNNER_TEMP/cb-bin/cb" --version
+          "$RUNNER_TEMP/cb-bin/copy-block" --version
+          "$RUNNER_TEMP/cb-bin/agy-cb" --version
           ./install.sh --uninstall --prefix "$RUNNER_TEMP/cb-bin"

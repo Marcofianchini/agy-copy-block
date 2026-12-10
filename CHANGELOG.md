@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.3.0
+- **Prevented Linux X11/Wayland hangs & locale crashes:** Clipboard subprocesses now pass raw UTF-8 bytes with `stdout=DEVNULL`, `stderr=DEVNULL`, and a 5s timeout so `xclip`/`wl-copy` daemons cannot hang `!copy-block` pipes and `LANG=C` containers cannot hit `UnicodeEncodeError`.
+- **Clean piped fallback (no stdout garbage):** OSC 52 is only emitted to `/dev/tty` or a real TTY stdout; when piped with no clipboard tool or TTY, saves cleanly to `~/.cache/agy-copy-block/last` (mode `0600`) without dumping raw escape bytes.
+- **WSL2/Windows UTF-8 fidelity:** Prefers PowerShell UTF-8 `Set-Clipboard` for non-ASCII blocks (avoiding `clip.exe` OEM codepage mojibake) while keeping fast `clip.exe` for pure ASCII.
+- **Conflict-safe `cb` alias:** `install.sh` always installs `copy-block` and `agy-cb`; only creates `cb` when no other `cb` binary (e.g. Homebrew's `clipboard`) exists on `PATH` (with `--no-cb-alias` option), and `--uninstall` never removes a third-party `cb`.
+- **Parser, multi-terminal & UX polish:** Preserves intentional indentation on column-0 fences (only dedents indented/blockquoted fences), adds bounded macOS `ps`/`lsof` multi-terminal log detection, errors explicitly on ambiguous `-c` prefixes, handles Ctrl+C/EOF/quit cleanly in `-i`, and streamlines codebase (~33% leaner).
+
 ## v2.2.0
 - **Security & privacy hardening:** Replaced world-readable `/tmp/copy-block.last` fallback with an atomic owner-only cache file (`$XDG_CACHE_HOME/agy-copy-block/last` or `~/.cache/agy-copy-block/last`, dir `0700` / file `0600`; override with `COPY_BLOCK_LAST_FILE`).
 - **Cross-platform polish:** Added `--version` / `-V`, Windows/WSL PowerShell `Set-Clipboard` fallback, Android/Termux `termux-clipboard-set`, and GNU Screen (`$STY`) OSC 52 DCS passthrough.

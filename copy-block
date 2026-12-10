@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic code-block extractor/copier for the Antigravity CLI (agy).
+"""Deterministic fenced code-block extractor/copier for Google Antigravity CLI (agy).
 
-Reads the active conversation's full transcript directly (no LLM), inspects the
-final assistant response of the latest turn (or -m K), extracts fenced code
-blocks (including non-coding blocks like markdown/text/json/yaml, indented
-blocks inside lists/blockquotes, and nested fences), and copies cleanly to the
-clipboard or prints to stdout.
+Reads the active conversation's full transcript directly (zero LLM tokens),
+extracts fenced blocks from the final assistant response of the latest turn
+(or -m K), and copies cleanly to the clipboard or prints to stdout.
 """
 
 from __future__ import annotations
@@ -23,30 +21,18 @@ import tempfile
 import textwrap
 from pathlib import Path
 
-APP_DATA_ENV = "ANTIGRAVITY_APP_DATA_DIR"
-DEFAULT_APP_DATA = Path.home() / ".gemini" / "antigravity-cli"
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
-SHELL_LANGS = {
+SHELL_LANGS = frozenset({
     "sh", "bash", "zsh", "shell", "fish", "ksh", "dash", "ash",
     "console", "terminal", "shellsession", "shell-session",
     "powershell", "ps1", "pwsh", "cmd", "bat", "dos",
-}
-
-CONTAINER_LANGS = {"", "markdown", "md", "mdx", "text", "txt", "prompt", "rst"}
-
+})
+CONTAINER_LANGS = frozenset({"", "markdown", "md", "mdx", "text", "txt", "prompt", "rst"})
 LANG_ALIASES = {
-    "md": "markdown",
-    "py": "python",
-    "py3": "python",
-    "python3": "python",
-    "yml": "yaml",
-    "js": "javascript",
-    "ts": "typescript",
-    "txt": "text",
-    "sh": "sh",
+    "md": "markdown", "py": "python", "py3": "python", "python3": "python",
+    "yml": "yaml", "js": "javascript", "ts": "typescript", "txt": "text",
 }
-
 CMD_HINT_RE = re.compile(
     r"^(?:#!/|\$\s+|sudo\s+|git\s+|npm\s+|pnpm\s+|yarn\s+|npx\s+|docker\s+|kubectl\s+|"
     r"curl\s+|wget\s+|ssh\s+|scp\s+|rsync\s+|python3?\s+|pip3?\s+|uv\s+|cargo\s+|go\s+|"
@@ -54,8 +40,6 @@ CMD_HINT_RE = re.compile(
     r"agy\s+|gh\s+|brew\s+|apt(?:-get)?\s+|dnf\s+|systemctl\s+|journalctl\s+|"
     r"terraform\s+|gcloud\s+|bash\s+|sh\s+|env\s+|set\s+-[a-z]+)"
 )
-
-# Log markers in cli.log that reflect the TUI's active conversation.
 ACTIVE_CONV_RE = re.compile(
     r"(?:Streaming conversation "
     r"|Starting conversation update stream for "
@@ -65,31 +49,25 @@ ACTIVE_CONV_RE = re.compile(
     r"|Resuming conversation )"
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
 )
-
-FENCE_LINE_RE = re.compile(r"^([ \t]*(?:>[ \t]?)*)([ \t]*)(`{3,}|~{3,})(.*)$")
-
-OSC52_SAFE_B64_LIMIT = 100_000  # ~75 KB raw payload (classic xterm/tmux limit)
+FENCE_RE = re.compile(r"^((?:[ \t]*>[ \t]?)*)([ \t]*)(`{3,}|~{3,})(.*)$")
+OSC52_SAFE_B64 = 100_000  # ~75 KB raw payload (classic terminal limit)
 
 
 def app_data_dir() -> Path:
-    env_dir = os.environ.get(APP_DATA_ENV)
-    if env_dir:
-        return Path(env_dir).expanduser()
-    return DEFAULT_APP_DATA
+    env = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+    return Path(env).expanduser() if env else Path.home() / ".gemini" / "antigravity-cli"
 
 
 def iter_lines_reverse(path: Path, chunk_size: int = 65536):
-    """Yield lines from a file in reverse order (last line first) without loading it all."""
+    """Yield non-empty raw lines from EOF backwards without loading huge files."""
     with path.open("rb") as fh:
         fh.seek(0, os.SEEK_END)
-        pos = fh.tell()
-        carry = b""
+        pos, carry = fh.tell(), b""
         while pos > 0:
-            read_len = min(chunk_size, pos)
-            pos -= read_len
+            step = min(chunk_size, pos)
+            pos -= step
             fh.seek(pos)
-            buf = fh.read(read_len) + carry
-            parts = buf.split(b"\n")
+            parts = (fh.read(step) + carry).split(b"\n")
             carry = parts[0]
             for line in reversed(parts[1:]):
                 if line:
@@ -99,56 +77,76 @@ def iter_lines_reverse(path: Path, chunk_size: int = 65536):
 
 
 def find_ancestor_agy_log() -> Path | None:
-    """On Linux, walk ancestor PIDs to find the enclosing agy process's open cli-*.log."""
-    if not Path("/proc").is_dir():
-        return None
-    pid = os.getpid()
-    seen: set[int] = set()
-    for _ in range(16):
-        if pid <= 0 or pid in seen:
-            break
-        seen.add(pid)
-        stat_p = Path(f"/proc/{pid}/stat")
-        try:
-            stat_txt = stat_p.read_text(encoding="utf-8", errors="replace")
-            rparen = stat_txt.rfind(")")
-            if rparen == -1:
+    """Find the enclosing agy process's open cli-*.log (multi-instance safe)."""
+    if Path("/proc").is_dir():
+        pid, seen = os.getpid(), set()
+        for _ in range(16):
+            if pid <= 0 or pid in seen:
                 break
-            comm = stat_txt[stat_txt.find("(") + 1 : rparen]
-            fields = stat_txt[rparen + 2 :].split()
-            ppid = int(fields[1]) if len(fields) > 1 else 0
-        except (OSError, ValueError):
-            break
-
-        if "agy" in comm.lower() or "antigravity" in comm.lower():
-            fd_dir = Path(f"/proc/{pid}/fd")
+            seen.add(pid)
             try:
-                for fd in fd_dir.iterdir():
-                    try:
-                        target = os.readlink(fd)
-                    except OSError:
-                        continue
-                    if "/log/cli-" in target and target.endswith(".log"):
-                        p = Path(target)
-                        if p.is_file():
-                            return p
-            except OSError:
-                pass
+                stat = Path(f"/proc/{pid}/stat").read_text("utf-8", errors="replace")
+                rp = stat.rfind(")")
+                comm = stat[stat.find("(") + 1 : rp].lower()
+                ppid = int(stat[rp + 2 :].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+            if "agy" in comm or "antigravity" in comm:
+                try:
+                    for fd in Path(f"/proc/{pid}/fd").iterdir():
+                        try:
+                            target = os.readlink(fd)
+                        except OSError:
+                            continue
+                        if "/log/cli-" in target and target.endswith(".log") and Path(target).is_file():
+                            return Path(target)
+                except OSError:
+                    pass
+            if pid == 1 or ppid == pid:
+                break
+            pid = ppid
+        return None
 
-        if pid == 1 or ppid == pid:
-            break
-        pid = ppid
+    if sys.platform == "darwin" and shutil.which("lsof"):
+        pid, seen = os.getpid(), set()
+        for _ in range(12):
+            if pid <= 1 or pid in seen:
+                break
+            seen.add(pid)
+            try:
+                out = subprocess.check_output(
+                    ["ps", "-o", "ppid=,comm=", "-p", str(pid)], text=True, timeout=1, stderr=subprocess.DEVNULL
+                ).strip().split(None, 1)
+                if len(out) < 2:
+                    break
+                ppid, comm = int(out[0]), out[1].lower()
+            except (subprocess.SubprocessError, OSError, ValueError):
+                break
+            if "agy" in comm or "antigravity" in comm:
+                try:
+                    lsof = subprocess.check_output(
+                        ["lsof", "-nP", "-p", str(pid), "-Fn"], text=True, timeout=1, stderr=subprocess.DEVNULL
+                    )
+                    for ln in lsof.splitlines():
+                        if ln.startswith("n") and "/log/cli-" in ln and ln.endswith(".log"):
+                            p = Path(ln[1:])
+                            if p.is_file():
+                                return p
+                except (subprocess.SubprocessError, OSError):
+                    pass
+                break
+            pid = ppid
     return None
 
 
-def detect_active_conversation_from_log(app_dir: Path) -> str | None:
-    """Scan the active agy log backwards for the most recent active conversation UUID."""
+def detect_active_conversation(app_dir: Path) -> str | None:
     candidates: list[Path] = []
     anc = find_ancestor_agy_log()
     if anc:
         try:
-            if anc.resolve().is_relative_to(app_dir.resolve()):
-                candidates.append(anc.resolve())
+            resolved_anc = anc.resolve()
+            if resolved_anc.is_relative_to(app_dir.resolve()):
+                candidates.append(resolved_anc)
         except OSError:
             pass
     cli_log = app_dir / "cli.log"
@@ -162,8 +160,7 @@ def detect_active_conversation_from_log(app_dir: Path) -> str | None:
             for raw in iter_lines_reverse(log_path, chunk_size=131072):
                 if b"conversation" not in raw:
                     continue
-                line = raw.decode("utf-8", errors="replace")
-                m = ACTIVE_CONV_RE.search(line)
+                m = ACTIVE_CONV_RE.search(raw.decode("utf-8", errors="replace"))
                 if m:
                     return m.group(1)
         except OSError:
@@ -171,39 +168,40 @@ def detect_active_conversation_from_log(app_dir: Path) -> str | None:
     return None
 
 
-def resolve_transcript_path(app_dir: Path, conv_override: str | None) -> tuple[Path, str]:
-    """Locate transcript_full.jsonl (preferred) or transcript.jsonl for the target conversation."""
+def pick_transcript_in(logs_dir: Path) -> Path | None:
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        p = logs_dir / name
+        if p.is_file():
+            return p
+    return None
+
+
+def resolve_transcript(app_dir: Path, conv_arg: str | None) -> tuple[Path, str]:
     brain = app_dir / "brain"
-
-    def find_for_cid(cid: str) -> Path | None:
-        # Support full UUID or unique prefix match
-        direct = brain / cid / ".system_generated" / "logs"
-        dirs = [direct] if direct.is_dir() else [
-            Path(p) / ".system_generated" / "logs"
-            for p in sorted(glob.glob(str(brain / f"{cid}*")))
-            if (Path(p) / ".system_generated" / "logs").is_dir()
-        ]
-        for logs_dir in dirs:
-            for name in ("transcript_full.jsonl", "transcript.jsonl"):
-                cand = logs_dir / name
-                if cand.is_file():
-                    return cand
-        return None
-
-    cid = conv_override or os.environ.get("COPY_BLOCK_CONVERSATION")
+    explicit = conv_arg or os.environ.get("COPY_BLOCK_CONVERSATION")
+    cid = explicit
     if not cid and os.environ.get("ANTIGRAVITY_AGENT") == "1":
         cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
     if not cid:
-        cid = detect_active_conversation_from_log(app_dir)
+        cid = detect_active_conversation(app_dir)
 
     if cid:
-        found = find_for_cid(cid)
-        if found:
-            return found, found.parents[2].name
-        if conv_override or os.environ.get("COPY_BLOCK_CONVERSATION"):
+        direct = pick_transcript_in(brain / cid / ".system_generated" / "logs")
+        if direct:
+            return direct, cid
+        matches = [
+            p for d in glob.glob(str(brain / f"{cid}*"))
+            if (p := pick_transcript_in(Path(d) / ".system_generated" / "logs")) is not None
+        ]
+        if len(matches) == 1:
+            return matches[0], matches[0].parents[2].name
+        if len(matches) > 1:
+            matches.sort(key=os.path.getmtime, reverse=True)
+            names = ", ".join(m.parents[2].name[:8] for m in matches[:6])
+            sys.exit(f"ambiguous conversation prefix '{cid}' ({len(matches)} matches: {names})")
+        if explicit:
             sys.exit(f"no transcript found for conversation '{cid}'")
 
-    # Fallback: most recently modified transcript_full.jsonl (or transcript.jsonl)
     all_t = glob.glob(str(brain / "*" / ".system_generated" / "logs" / "transcript_full.jsonl"))
     if not all_t:
         all_t = glob.glob(str(brain / "*" / ".system_generated" / "logs" / "transcript.jsonl"))
@@ -214,51 +212,39 @@ def resolve_transcript_path(app_dir: Path, conv_override: str | None) -> tuple[P
 
 
 def load_recent_final_responses(transcript_path: Path, count: int) -> list[str]:
-    """Read transcript backwards and return up to `count` most recent turn-final assistant replies.
-
-    Groups by USER_INPUT turns so intermediate background-task wait messages in the same turn
-    do not shadow prior turns. Returns responses ordered most-recent first (index 0 == -m 1).
-    """
+    """Return up to `count` turn-final assistant responses (most recent first)."""
     turns: list[str] = []
-    cur_turn_final: str | None = None
-
+    cur_final: str | None = None
     for raw in iter_lines_reverse(transcript_path):
-        # Fast byte pre-filter avoids JSON parsing huge GENERIC tool-output lines
-        is_planner = b'"PLANNER_RESPONSE"' in raw
-        is_user = b'"USER_INPUT"' in raw
-        if not is_planner and not is_user:
+        if b'"PLANNER_RESPONSE"' not in raw and b'"USER_INPUT"' not in raw:
             continue
         try:
             obj = json.loads(raw.decode("utf-8", errors="replace"))
         except ValueError:
             continue
-
-        step_type = obj.get("type")
-        if step_type == "PLANNER_RESPONSE":
-            # Only take the LAST non-tool PLANNER_RESPONSE with text in this turn.
-            # Because we scan backwards, the FIRST such message we encounter in a turn IS the last one.
-            if cur_turn_final is None and not obj.get("tool_calls"):
+        kind = obj.get("type")
+        if kind == "PLANNER_RESPONSE":
+            if cur_final is None and not obj.get("tool_calls"):
                 content = obj.get("content")
                 if isinstance(content, str) and content.strip():
-                    cur_turn_final = content
-        elif step_type == "USER_INPUT":
-            if cur_turn_final is not None:
-                turns.append(cur_turn_final)
-                cur_turn_final = None
-                if len(turns) >= count:
-                    return turns
-
-    if cur_turn_final is not None and len(turns) < count:
-        turns.append(cur_turn_final)
+                    cur_final = content
+        elif kind == "USER_INPUT" and cur_final is not None:
+            turns.append(cur_final)
+            cur_final = None
+            if len(turns) >= count:
+                return turns
+    if cur_final is not None and len(turns) < count:
+        turns.append(cur_final)
     return turns
 
 
-def normalize_lang(raw_info: str) -> str:
-    s = raw_info.strip()
-    if not s:
-        return ""
-    tok = re.split(r"[\s,{;:]", s, maxsplit=1)[0].lower()
-    return tok
+def unquote_line(line: str, quote_count: int) -> str:
+    for _ in range(quote_count):
+        m = re.match(r"^[ \t]*>[ \t]?(.*)$", line)
+        if not m:
+            break
+        line = m.group(1)
+    return line
 
 
 def looks_like_shell(lang: str, content: str) -> bool:
@@ -268,117 +254,70 @@ def looks_like_shell(lang: str, content: str) -> bool:
         return False
     for ln in content.splitlines():
         s = ln.strip()
-        if not s or s.startswith("#"):
-            continue
-        return bool(CMD_HINT_RE.match(s))
+        if s and not s.startswith("#"):
+            return bool(CMD_HINT_RE.match(s))
     return False
 
 
-def strip_blockquote_prefix(line: str, quote_prefix: str) -> str:
-    """Remove matching leading blockquote '>' markers from a line."""
-    if not quote_prefix:
-        return line
-    quote_count = quote_prefix.count(">")
-    rest = line
-    for _ in range(quote_count):
-        m = re.match(r"^[ \t]*>[ \t]?(.*)$", rest)
-        if m:
-            rest = m.group(1)
-        else:
-            break
-    return rest
-
-
-def clean_block_body(buf: list[str], quote_prefix: str, indent_str: str) -> str:
-    """Strip blockquote prefixes and outer fence indentation without breaking relative indentation."""
-    lines = [strip_blockquote_prefix(ln, quote_prefix) for ln in buf]
-    if indent_str:
-        stripped = []
-        for ln in lines:
-            if ln.startswith(indent_str):
-                stripped.append(ln[len(indent_str) :])
-            else:
-                stripped.append(ln)
-        lines = stripped
-    body = textwrap.dedent("\n".join(lines))
-    return body.strip("\n")
-
-
 def extract_fenced_blocks(markdown: str, include_nested: bool = False) -> list[dict]:
-    """Extract fenced code blocks with full support for:
-    - Backtick (```) and tilde (~~~) fences of length >= 3
-    - Arbitrary indentation (e.g., inside numbered/bulleted lists) and blockquotes (> ```)
-    - Nested fences inside markdown/text blocks (even when inner fence uses the same 3 backticks!)
-    """
-    raw_lines = markdown.splitlines()
+    """Extract fenced blocks (``` and ~~~) with list-indent, blockquote, and nested-fence support."""
+    lines = markdown.splitlines()
     blocks: list[dict] = []
-    i = 0
-    n = len(raw_lines)
+    i, n = 0, len(lines)
 
     while i < n:
-        m = FENCE_LINE_RE.match(raw_lines[i])
+        m = FENCE_RE.match(lines[i])
         if not m:
             i += 1
             continue
-
-        quote_prefix, indent_str, fence, rest = m.groups()
-        # A valid opening backtick fence cannot contain backticks in its info string (CommonMark).
-        fence_char = fence[0]
-        fence_len = len(fence)
-        if fence_char == "`" and "`" in rest:
+        qprefix, indent, fence, rest = m.groups()
+        fchar, flen = fence[0], len(fence)
+        if fchar == "`" and "`" in rest:
             i += 1
             continue
 
-        lang_raw = normalize_lang(rest)
+        qcount = qprefix.count(">")
+        lang_raw = re.split(r"[\s,{;:]", rest.strip(), maxsplit=1)[0].lower() if rest.strip() else ""
         is_container = lang_raw in CONTAINER_LANGS
+        close_re = re.compile(rf"^[ \t]*{re.escape(fchar)}{{{flen},}}[ \t]*$")
+        inner_re = re.compile(rf"^[ \t]*{re.escape(fchar)}{{3,}}([^\n]+)$")
+
+        def is_close(s: str) -> bool:
+            return bool(close_re.match(unquote_line(s, qcount)))
+
+        def is_inner_open(s: str) -> bool:
+            om = inner_re.match(unquote_line(s, qcount))
+            info = om.group(1).strip() if om else ""
+            return bool(info and not (fchar == "`" and "`" in info))
+
         buf: list[str] = []
-        nested_depth = 0
+        depth = 0
         i += 1
-
-        def is_bare_close(line_text: str) -> bool:
-            unq = strip_blockquote_prefix(line_text, quote_prefix)
-            cm = re.match(rf"^[ \t]*({re.escape(fence_char)}{{{fence_len},}})[ \t]*$", unq)
-            return bool(cm)
-
-        def is_inner_open(line_text: str) -> bool:
-            unq = strip_blockquote_prefix(line_text, quote_prefix)
-            om = re.match(rf"^[ \t]*({re.escape(fence_char)}{{3,}})([^\n]+)$", unq)
-            if not om:
-                return False
-            info = om.group(2).strip()
-            if not info:
-                return False
-            if fence_char == "`" and "`" in info:
-                return False
-            return True
-
         while i < n:
-            ln = raw_lines[i]
-            if is_bare_close(ln):
-                if nested_depth > 0:
-                    nested_depth -= 1
+            ln = lines[i]
+            if is_close(ln):
+                if depth > 0:
+                    depth -= 1
                     buf.append(ln)
                     i += 1
                     continue
-                i += 1  # consume closing fence
+                i += 1
                 break
-
             if is_container and is_inner_open(ln):
-                # Lookahead: count net bare closes remaining after accounting for later info-fences.
-                # Need >= nested_depth + 2 (1 for this inner block + open inner blocks + 1 for outer).
-                rem_closes = 0
-                rem_opens = 0
-                for k in range(i + 1, n):
-                    if is_bare_close(raw_lines[k]):
-                        rem_closes += 1
-                    elif is_inner_open(raw_lines[k]):
-                        rem_opens += 1
-                if (rem_closes - rem_opens) >= nested_depth + 2:
-                    nested_depth += 1
+                rem_c = sum(1 for k in range(i + 1, n) if is_close(lines[k]))
+                rem_o = sum(1 for k in range(i + 1, n) if is_inner_open(lines[k]))
+                if (rem_c - rem_o) >= depth + 2:
+                    depth += 1
             buf.append(ln)
             i += 1
 
-        content = clean_block_body(buf, quote_prefix, indent_str)
+        body_lines = [unquote_line(ln, qcount) for ln in buf] if qcount else buf
+        if indent:
+            body_lines = [ln[len(indent) :] if ln.startswith(indent) else ln for ln in body_lines]
+        body = "\n".join(body_lines)
+        if indent or qcount:
+            body = textwrap.dedent(body)
+        content = body.strip("\n")
         if not content.strip():
             continue
 
@@ -388,82 +327,61 @@ def extract_fenced_blocks(markdown: str, include_nested: bool = False) -> list[d
         blocks.append({
             "lang": lang,
             "is_shell": looks_like_shell(lang_raw, content),
-            "line_count": len(content.splitlines()),
+            "lines": len(content.splitlines()),
             "bytes": len(content.encode("utf-8")),
             "preview": preview[:90],
             "content": content,
             "nested_in": None,
         })
-
         if include_nested and is_container and ("```" in content or "~~~" in content):
             for sub in extract_fenced_blocks(content, include_nested=False):
                 sub["nested_in"] = parent_idx
                 blocks.append(sub)
-
     return blocks
 
 
 def filter_blocks(blocks: list[dict], shell_only: bool, langs: str | None) -> list[dict]:
-    out = blocks
-    if shell_only:
-        out = [b for b in out if b["is_shell"]]
+    out = [b for b in blocks if b["is_shell"]] if shell_only else blocks
     if langs:
         wanted = set()
         for tok in langs.split(","):
             t = tok.strip().lower()
-            if not t:
-                continue
-            wanted.add(t)
-            if t in LANG_ALIASES:
-                wanted.add(LANG_ALIASES[t])
-        out = [
-            b for b in out
-            if b["lang"] in wanted or LANG_ALIASES.get(b["lang"], b["lang"]) in wanted
-        ]
+            if t:
+                wanted.add(t)
+                wanted.add(LANG_ALIASES.get(t, t))
+        out = [b for b in out if b["lang"] in wanted or LANG_ALIASES.get(b["lang"], b["lang"]) in wanted]
     return out
 
 
-def strip_shell_prompts(text: str) -> str:
-    return "\n".join(ln[2:] if ln.startswith("$ ") else ln for ln in text.splitlines())
-
-
 def format_list(blocks: list[dict]) -> str:
-    lines = []
+    rows = []
     for i, b in enumerate(blocks, 1):
-        tag = b["lang"]
-        if b.get("nested_in"):
-            tag = f"{tag} in #{b['nested_in']}"
-        size_hint = f", {b['bytes'] / 1024:.1f}KB" if b["bytes"] >= 4096 else ""
-        lines.append(f"[{i}] ({tag}, {b['line_count']}L{size_hint}) {b['preview']}")
-    return "\n".join(lines)
-
-
-def default_last_file() -> Path:
-    override = os.environ.get("COPY_BLOCK_LAST_FILE")
-    if override:
-        return Path(override).expanduser()
-    xdg_cache = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
-    return base / "agy-copy-block" / "last"
+        tag = f"{b['lang']} in #{b['nested_in']}" if b["nested_in"] else b["lang"]
+        kb = f", {b['bytes'] / 1024:.1f}KB" if b["bytes"] >= 4096 else ""
+        rows.append(f"[{i}] ({tag}, {b['lines']}L{kb}) {b['preview']}")
+    return "\n".join(rows)
 
 
 def save_last_file(text: str) -> Path | None:
-    """Atomically save the copied block with owner-only permissions (0600)."""
+    """Atomically save copied block with owner-only permissions (0600)."""
+    override = os.environ.get("COPY_BLOCK_LAST_FILE")
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    primary = Path(override).expanduser() if override else (
+        (Path(xdg).expanduser() if xdg else Path.home() / ".cache") / "agy-copy-block" / "last"
+    )
+    fallback = Path(tempfile.gettempdir()) / (
+        f"agy-copy-block-{os.getuid()}.last" if hasattr(os, "getuid") else "agy-copy-block.last"
+    )
     payload = text if text.endswith("\n") else text + "\n"
-    candidates = [
-        default_last_file(),
-        Path(tempfile.gettempdir()) / f"agy-copy-block-{os.getuid()}.last"
-        if hasattr(os, "getuid")
-        else Path(tempfile.gettempdir()) / "agy-copy-block.last",
-    ]
-    for target in candidates:
+
+    for target in (primary, fallback):
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 os.chmod(target.parent, 0o700)
             except OSError:
                 pass
-            fd, tmp_name = tempfile.mkstemp(prefix=".last-", dir=str(target.parent))
+            fd, tmp = tempfile.mkstemp(prefix=".last-", dir=str(target.parent))
             try:
                 try:
                     os.fchmod(fd, 0o600)
@@ -471,27 +389,45 @@ def save_last_file(text: str) -> Path | None:
                     pass
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(payload)
-                os.replace(tmp_name, target)
+                os.replace(tmp, target)
+                return target
             except Exception:
                 try:
-                    os.unlink(tmp_name)
+                    os.unlink(tmp)
                 except OSError:
                     pass
                 raise
-            return target
         except OSError:
             continue
     return None
 
 
-def copy_to_clipboard(text: str) -> tuple[str, Path | None, str | None]:
-    """Copy text via native clipboard tool, falling back to tmux/OSC 52 + private cache file."""
+def run_clipboard_cmd(cmd: list[str], data: bytes) -> bool:
+    """Run clipboard tool safely (DEVNULL stdout/stderr prevents xclip/wl-copy pipe hangs)."""
+    if not shutil.which(cmd[0]):
+        return False
+    try:
+        subprocess.run(
+            cmd, input=data, check=True, timeout=5,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return True
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def copy_to_clipboard(text: str) -> tuple[str | None, Path | None, str | None]:
+    raw = text.encode("utf-8")
+    ps_utf8 = [
+        "powershell.exe", "-NoProfile", "-Command",
+        "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+    ]
     cmds: list[tuple[list[str], str]] = []
     if sys.platform == "darwin":
         cmds.append((["pbcopy"], "pbcopy"))
     elif sys.platform == "win32":
-        cmds.append((["clip.exe"], "clip.exe"))
-        cmds.append((["powershell.exe", "-NoProfile", "-Command", "Set-Clipboard"], "powershell"))
+        cmds.extend([(["clip.exe"], "clip.exe"), (ps_utf8, "powershell")] if text.isascii()
+                    else [(ps_utf8, "powershell"), (["clip.exe"], "clip.exe")])
     else:
         if os.environ.get("WAYLAND_DISPLAY"):
             cmds.append((["wl-copy"], "wl-copy"))
@@ -499,79 +435,45 @@ def copy_to_clipboard(text: str) -> tuple[str, Path | None, str | None]:
             cmds.append((["xclip", "-selection", "clipboard"], "xclip"))
             cmds.append((["xsel", "--clipboard", "--input"], "xsel"))
         cmds.append((["termux-clipboard-set"], "termux-clipboard"))
-        # WSL bridge to Windows clipboard
-        cmds.append((["clip.exe"], "clip.exe"))
+        # WSL bridge: clip.exe is fast for ASCII; PowerShell preserves UTF-8 for non-ASCII
+        cmds.extend([(["clip.exe"], "clip.exe"), (ps_utf8, "powershell")] if text.isascii()
+                    else [(ps_utf8, "powershell"), (["clip.exe"], "clip.exe")])
 
     for cmd, name in cmds:
-        if shutil.which(cmd[0]):
-            try:
-                subprocess.run(cmd, input=text, text=True, check=True, stderr=subprocess.DEVNULL)
-                return name, None, None
-            except (subprocess.SubprocessError, OSError):
-                continue
+        if run_clipboard_cmd(cmd, raw):
+            return name, None, None
 
-    # tmux native clipboard bridge (works without allow-passthrough when set-clipboard is on/external)
-    if os.environ.get("TMUX") and shutil.which("tmux"):
-        try:
-            subprocess.run(
-                ["tmux", "load-buffer", "-w", "-"],
-                input=text,
-                text=True,
-                check=True,
-                stderr=subprocess.DEVNULL,
-            )
-            saved = save_last_file(text)
-            return "tmux", saved, None
-        except (subprocess.SubprocessError, OSError):
-            pass
+    if os.environ.get("TMUX") and run_clipboard_cmd(["tmux", "load-buffer", "-w", "-"], raw):
+        return "tmux", save_last_file(text), None
 
-    # OSC 52 fallback (SSH / container / tmux / screen)
-    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    # OSC 52 fallback: only write to /dev/tty or a real TTY stdout (never pollute piped stdout)
+    encoded = base64.b64encode(raw).decode("ascii")
     osc = f"\x1b]52;c;{encoded}\x07"
     if os.environ.get("TMUX"):
         osc = f"\x1bPtmux;\x1b{osc}\x1b\\"
     elif os.environ.get("STY"):
-        # GNU Screen DCS passthrough
         osc = f"\x1bP{osc}\x1b\\"
 
     warn = None
-    if len(encoded) > OSC52_SAFE_B64_LIMIT:
+    if len(encoded) > OSC52_SAFE_B64:
         warn = (
-            f"warning: block is {len(text.encode('utf-8')) / 1024:.1f}KB; "
-            "some terminals truncate OSC 52 payloads >75KB (use --print or the saved file)"
+            f"warning: block is {len(raw) / 1024:.1f}KB; "
+            "some terminals truncate OSC 52 payloads >75KB (use -p or the saved file)"
         )
 
-    sent_tty = False
+    method: str | None = None
     try:
         with open("/dev/tty", "w", encoding="utf-8") as tty:
             tty.write(osc)
             tty.flush()
-        sent_tty = True
+        method = "osc52"
     except OSError:
-        sys.stdout.write(osc)
-        sys.stdout.flush()
+        if sys.stdout.isatty():
+            sys.stdout.write(osc)
+            sys.stdout.flush()
+            method = "osc52"
 
-    saved = save_last_file(text)
-    method = "osc52" if sent_tty else "osc52(stdout)"
-    return method, saved, warn
-
-
-def pick_interactive(blocks: list[dict]) -> int:
-    if shutil.which("fzf"):
-        entries = format_list(blocks)
-        proc = subprocess.run(
-            ["fzf", "--height=40%", "--reverse", "--prompt=copy-block > "],
-            input=entries,
-            text=True,
-            capture_output=True,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            sys.exit(1)
-        return int(proc.stdout.strip().split("]", 1)[0].lstrip("["))
-
-    print(format_list(blocks))
-    raw = input(f"Select block [1-{len(blocks)}]: ").strip()
-    return int(raw)
+    return method, save_last_file(text), warn
 
 
 def parse_index(raw: str | None, total: int) -> int | None:
@@ -585,60 +487,72 @@ def parse_index(raw: str | None, total: int) -> int | None:
         sys.exit(f"invalid block selector '{raw}' (use 1-{total} or 'last')")
 
 
+def pick_interactive(blocks: list[dict]) -> int:
+    if shutil.which("fzf"):
+        proc = subprocess.run(
+            ["fzf", "--height=40%", "--reverse", "--prompt=copy-block > "],
+            input=format_list(blocks), text=True, capture_output=True,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            sys.exit(1)
+        return int(proc.stdout.strip().split("]", 1)[0].lstrip("["))
+
+    print(format_list(blocks))
+    try:
+        raw = input(f"Select block [1-{len(blocks)}, last, or q]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        sys.exit(130)
+    if not raw or raw.lower() in {"q", "quit"}:
+        sys.exit(1)
+    idx = parse_index(raw, len(blocks))
+    assert idx is not None
+    return idx
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(
+    p = argparse.ArgumentParser(
         prog="copy-block",
         description="Extract and copy fenced code blocks from the final agy response (deterministic, no LLM).",
     )
-    parser.add_argument("index", nargs="?", help="1-based block index to copy, or 'last'")
-    parser.add_argument("--list", action="store_true", help="List detected blocks without copying")
-    parser.add_argument("-p", "--print", dest="do_print", action="store_true", help="Print block to stdout instead of copying")
-    parser.add_argument("-s", "--shell", action="store_true", help="Filter to shell/script blocks only")
-    parser.add_argument("-l", "--lang", help="Filter by language(s), comma-separated (e.g. bash,markdown)")
-    parser.add_argument("--nested", action="store_true", help="Also list inner blocks nested inside markdown/text blocks")
-    parser.add_argument("-a", "--all", action="store_true", help="Include all block types (default; kept for compatibility)")
-    parser.add_argument("--strip-prompt", action="store_true", help="Strip leading '$ ' shell prompts")
-    parser.add_argument("-m", "--message", type=int, default=1, help="K-th most recent turn's final response (default: 1)")
-    parser.add_argument("-c", "--conv", help="Conversation UUID (or unique prefix)")
-    parser.add_argument("-i", "--interactive", action="store_true", help="Pick interactively (fzf or prompt) if multiple blocks")
-    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress conversation header on stderr")
-    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
-    args = parser.parse_args()
+    p.add_argument("index", nargs="?", help="1-based block index to copy, or 'last'")
+    p.add_argument("--list", action="store_true", help="List detected blocks without copying")
+    p.add_argument("-p", "--print", dest="do_print", action="store_true", help="Print raw block to stdout")
+    p.add_argument("-s", "--shell", action="store_true", help="Filter to shell/script blocks only")
+    p.add_argument("-l", "--lang", help="Filter by language(s), comma-separated (e.g. bash,markdown)")
+    p.add_argument("--nested", action="store_true", help="Also list inner blocks nested inside markdown/text blocks")
+    p.add_argument("-a", "--all", action="store_true", help="Include all block types (default; kept for compatibility)")
+    p.add_argument("--strip-prompt", action="store_true", help="Strip leading '$ ' shell prompts")
+    p.add_argument("-m", "--message", type=int, default=1, help="K-th most recent turn's final response (default: 1)")
+    p.add_argument("-c", "--conv", help="Conversation UUID (or unique prefix)")
+    p.add_argument("-i", "--interactive", action="store_true", help="Pick interactively (fzf or prompt)")
+    p.add_argument("-q", "--quiet", action="store_true", help="Suppress conversation header on stderr")
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    args = p.parse_args()
 
     if args.message < 1:
         sys.exit("-m/--message must be >= 1")
 
-    app_dir = app_data_dir()
-    transcript_path, cid = resolve_transcript_path(app_dir, args.conv)
+    transcript, cid = resolve_transcript(app_data_dir(), args.conv)
     if not args.quiet and not args.do_print:
         print(f"conversation {cid[:8]}", file=sys.stderr)
 
-    # Read a few extra turns so we can give a helpful hint if the latest turn has 0 blocks
-    probe_count = args.message + 3
-    responses = load_recent_final_responses(transcript_path, probe_count)
+    responses = load_recent_final_responses(transcript, args.message + 3)
     if len(responses) < args.message:
         sys.exit(f"no final response found (only {len(responses)} turn(s) in conversation {cid[:8]})")
 
-    target_md = responses[args.message - 1]
-    all_blocks = extract_fenced_blocks(target_md, include_nested=args.nested)
+    all_blocks = extract_fenced_blocks(responses[args.message - 1], include_nested=args.nested)
     blocks = filter_blocks(all_blocks, shell_only=args.shell, langs=args.lang)
-
     if not blocks:
         if all_blocks and (args.shell or args.lang):
             avail = ", ".join(sorted({b["lang"] for b in all_blocks}))
             sys.exit(f"no matching blocks in final response (available without filter: {avail})")
-        # Hint if an immediately preceding turn has blocks
         for offset in range(args.message, len(responses)):
-            prev_blocks = filter_blocks(
+            prev = filter_blocks(
                 extract_fenced_blocks(responses[offset], include_nested=args.nested),
-                shell_only=args.shell,
-                langs=args.lang,
+                shell_only=args.shell, langs=args.lang,
             )
-            if prev_blocks:
-                sys.exit(
-                    f"no fenced code blocks in final response -m {args.message} "
-                    f"(tip: -m {offset + 1} has {len(prev_blocks)} block(s))"
-                )
+            if prev:
+                sys.exit(f"no fenced code blocks in final response -m {args.message} (tip: -m {offset + 1} has {len(prev)} block(s))")
         sys.exit(f"no fenced code blocks in final response -m {args.message}")
 
     if args.list:
@@ -660,8 +574,10 @@ def main() -> None:
         sys.exit(f"invalid block index {chosen}; valid range is 1-{len(blocks)}")
 
     block = blocks[chosen - 1]
-    content = strip_shell_prompts(block["content"]) if args.strip_prompt else block["content"]
-
+    content = (
+        "\n".join(ln[2:] if ln.startswith("$ ") else ln for ln in block["content"].splitlines())
+        if args.strip_prompt else block["content"]
+    )
     if args.do_print:
         print(content)
         return
@@ -669,8 +585,13 @@ def main() -> None:
     method, saved, warn = copy_to_clipboard(content)
     if warn:
         print(warn, file=sys.stderr)
-    extra = f" (also saved to {saved})" if saved else ""
-    print(f"copied [{chosen}] ({block['lang']}, {block['line_count']}L) via {method}{extra}: {block['preview']}")
+    if method:
+        extra = f" (also saved to {saved})" if saved else ""
+        print(f"copied [{chosen}] ({block['lang']}, {block['lines']}L) via {method}{extra}: {block['preview']}")
+    elif saved:
+        print(f"saved [{chosen}] ({block['lang']}, {block['lines']}L) to {saved} (no clipboard tool or TTY; use -p to print)")
+    else:
+        sys.exit("could not copy (no clipboard tool, no TTY, and cache file unwritable; use -p to print)")
 
 
 if __name__ == "__main__":

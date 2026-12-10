@@ -38,8 +38,10 @@ curl -fsSL https://raw.githubusercontent.com/Marcofianchini/agy-copy-block/main/
 ```bash
 git clone https://github.com/Marcofianchini/agy-copy-block.git
 cd agy-copy-block
-./install.sh            # installs ~/.local/bin/copy-block + alias `cb`
+./install.sh            # installs copy-block, agy-cb, and conflict-safe cb
 ```
+
+> **Alias safety (`cb`):** `install.sh` always installs `copy-block` and `agy-cb`. It only creates the short `cb` symlink if no other `cb` command (such as Homebrew's `clipboard`) is already on your `PATH`, and `--uninstall` never removes a third-party `cb`. Pass `--no-cb-alias` to skip `cb` explicitly.
 
 To install elsewhere or uninstall:
 ```bash
@@ -66,7 +68,7 @@ Make sure `~/.local/bin` is on your `PATH`.
 !cb -i                  # interactive picker (fzf if installed, else numbered prompt)
 ```
 
-(`!copy-block` and `!cb` are identical.)
+(`!copy-block`, `!agy-cb`, and `!cb` are identical.)
 
 ### Example
 ```text
@@ -85,9 +87,9 @@ copied [1] (bash, 18L) via osc52 (also saved to ~/.cache/agy-copy-block/last): s
 
 - **Reads the full transcript, fast:** Prefers `transcript_full.jsonl` over compact `transcript.jsonl` (which truncates long responses at ~4 KB). Streams backwards from EOF in chunks (~65 ms even on 15 MB+ / 10k-line conversations).
 - **Turn-accurate final response:** Groups by `USER_INPUT` turns and selects the final non-tool `PLANNER_RESPONSE` per turn — ignoring commands run by the agent and intermediate background-task wait messages. If the latest reply has no blocks, it automatically hints which recent `-m K` turn does.
-- **Active conversation detection:** On Linux, walks parent PIDs (`/proc/<pid>/fd`) to read the enclosing `agy` process's own `cli-*.log` (multi-instance safe), falling back to `~/.gemini/antigravity-cli/cli.log` (reverse-scanned with no byte cap), then to the most recently modified transcript. Override anytime with `-c <id>` or `COPY_BLOCK_CONVERSATION=<id>`.
-- **Complete Markdown fence parser:** Includes **all** fenced blocks (` ``` ` and ` ~~~ `) by default (coding and non-coding alike). Extracts indented fences inside numbered/bulleted lists and blockquotes (`> `), dedents cleanly, and uses lookahead-balanced nested-fence tracking so `markdown`/`text` handoff blocks containing inner ` ```bash ... ``` ` snippets stay intact.
-- **Clipboard strategy:** Tries native tools first (`pbcopy` on macOS, `wl-copy` on Wayland, `xclip`/`xsel` when `DISPLAY` is set, `termux-clipboard-set`, `clip.exe` / PowerShell on Windows/WSL), then `tmux load-buffer -w`, then OSC 52 (with tmux/GNU Screen passthrough).
+- **Active conversation detection:** Walks parent PIDs (via `/proc/<pid>/fd` on Linux and `ps`/`lsof` on macOS) to read the enclosing `agy` process's own `cli-*.log` (multi-instance safe), falling back to `~/.gemini/antigravity-cli/cli.log` (reverse-scanned with no byte cap), then to the most recently modified transcript. Override anytime with `-c <id>` or `COPY_BLOCK_CONVERSATION=<id>`.
+- **Complete Markdown fence parser:** Includes **all** fenced blocks (` ``` ` and ` ~~~ `) by default (coding and non-coding alike). Preserves intentional indentation on column-0 fences, cleanly dedents indented list/blockquote fences (`> `), and uses lookahead-balanced nested-fence tracking so `markdown`/`text` handoff blocks containing inner ` ```bash ... ``` ` snippets stay intact.
+- **Clipboard strategy:** Tries native tools first (`pbcopy` on macOS, `wl-copy` on Wayland, `xclip`/`xsel` when `DISPLAY` is set, `termux-clipboard-set`, `clip.exe` / UTF-8 PowerShell `Set-Clipboard` on Windows/WSL — with `DEVNULL` stdio and timeouts so X11/Wayland daemons never hang), then `tmux load-buffer -w`, then OSC 52 (only to `/dev/tty` or a real TTY, never polluting piped stdout).
 
 ## Terminal & Clipboard Notes
 

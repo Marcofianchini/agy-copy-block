@@ -266,28 +266,74 @@ class CopyBlockTests(unittest.TestCase):
 
         r = run_cb(self.d, "-c", cid, "1", env={"PATH": f"{fake_bin}:/usr/bin:/bin"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("osc52", r.stdout)
+        # Must never dump raw OSC 52 escape bytes into a piped (non-TTY) stdout
+        self.assertNotIn("\x1b]52;", r.stdout)
         saved = pathlib.Path(self.d, ".cache/agy-copy-block/last")
         self.assertTrue(saved.is_file(), f"expected private cache at {saved}")
         self.assertEqual(saved.read_text(encoding="utf-8"), "echo fallback-ok\n")
         self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
 
-    def test_version_and_install_uninstall_script(self):
+    def test_column0_fence_preserves_intentional_indentation(self):
+        cid = "99999999-9999-9999-9999-999999999999"
+        md = "```yaml\n  services:\n    web:\n      image: nginx\n```\n"
+        write_conv(self.d, cid, [
+            {"type": "USER_INPUT", "content": "snippet"},
+            {"type": "PLANNER_RESPONSE", "content": md},
+        ])
+        r = run_cb(self.d, "-c", cid, "-p", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "  services:\n    web:\n      image: nginx\n")
+
+    def test_ambiguous_conversation_prefix_errors_explicitly(self):
+        write_conv(self.d, "dead0001-0000-0000-0000-000000000001", [
+            {"type": "USER_INPUT", "content": "a"},
+            {"type": "PLANNER_RESPONSE", "content": "```bash\necho 1\n```"},
+        ])
+        write_conv(self.d, "dead0002-0000-0000-0000-000000000002", [
+            {"type": "USER_INPUT", "content": "b"},
+            {"type": "PLANNER_RESPONSE", "content": "```bash\necho 2\n```"},
+        ])
+        r = run_cb(self.d, "-c", "dead", "--list")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ambiguous conversation prefix", r.stderr)
+        self.assertIn("dead0001", r.stderr)
+        self.assertIn("dead0002", r.stderr)
+
+    def test_version_and_conflict_safe_installer(self):
         rv = run_cb(self.d, "--version")
         self.assertEqual(rv.returncode, 0, rv.stderr)
         self.assertRegex(rv.stdout.strip(), r"^copy-block \d+\.\d+\.\d+$")
 
         installer = str(pathlib.Path(SCRIPT).parent / "install.sh")
         prefix = pathlib.Path(self.d, "custom-bin")
-        ri = subprocess.run(["bash", installer, "--prefix", str(prefix)], capture_output=True, text=True)
+        clean_env = {**os.environ, "PATH": "/usr/bin:/bin"}
+
+        # Fresh install creates copy-block, agy-cb, and cb
+        ri = subprocess.run(["bash", installer, "--prefix", str(prefix)], env=clean_env, capture_output=True, text=True)
         self.assertEqual(ri.returncode, 0, ri.stderr)
         self.assertTrue((prefix / "copy-block").is_file())
+        self.assertTrue((prefix / "agy-cb").is_symlink())
         self.assertTrue((prefix / "cb").is_symlink())
 
-        ru = subprocess.run(["bash", installer, "--uninstall", "--prefix", str(prefix)], capture_output=True, text=True)
+        # Uninstall removes all three
+        ru = subprocess.run(["bash", installer, "--uninstall", "--prefix", str(prefix)], env=clean_env, capture_output=True, text=True)
         self.assertEqual(ru.returncode, 0, ru.stderr)
         self.assertFalse((prefix / "copy-block").exists())
+        self.assertFalse((prefix / "agy-cb").exists())
         self.assertFalse((prefix / "cb").exists())
+
+        # Pre-existing third-party `cb` binary must NOT be overwritten or deleted
+        prefix.mkdir(parents=True, exist_ok=True)
+        existing_cb = prefix / "cb"
+        existing_cb.write_text("#!/bin/sh\necho third-party-clipboard\n")
+        ri2 = subprocess.run(["bash", installer, "--prefix", str(prefix)], env=clean_env, capture_output=True, text=True)
+        self.assertEqual(ri2.returncode, 0, ri2.stderr)
+        self.assertIn("skipped 'cb' alias", ri2.stdout)
+        self.assertIn("third-party-clipboard", existing_cb.read_text())
+
+        ru2 = subprocess.run(["bash", installer, "--uninstall", "--prefix", str(prefix)], env=clean_env, capture_output=True, text=True)
+        self.assertEqual(ru2.returncode, 0, ru2.stderr)
+        self.assertTrue(existing_cb.exists(), "uninstall must not delete a third-party cb binary")
 
 
 if __name__ == "__main__":
